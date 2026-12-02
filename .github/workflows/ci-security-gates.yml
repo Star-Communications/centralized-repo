@@ -1,0 +1,308 @@
+name: CI - Security Gates
+
+# Reusable workflow: runs four security checks in parallel on a service repo and fails the run when one of them finds a problem.
+#   1. secrets-scan      -> Gitleaks: passwords, keys and tokens committed anywhere in the git history.
+#   2. sast-sonarqube    -> SonarQube: vulnerabilities, bugs, hotspots and duplication in our own code (fails when the "Starcom Gate" quality gate fails).
+#   3. sast-semgrep      -> Semgrep: extra security patterns (OWASP Top 10) in our own code.
+#   4. sca-dependencies  -> Trivy: known CVEs in the NuGet packages the service ships with.
+# Skipping a specific finding is done in the calling repo: .gitleaksignore, .semgrepignore or "// nosemgrep", .trivyignore, or "Accept"/"False positive" in the SonarQube UI.
+# Currently supports .NET services; Node (SPAs) and Python (ocr-api) are added when those repos are onboarded.
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: "Runner to use for the jobs"
+        type: string
+        required: false
+        default: "ubuntu-latest"
+
+      project-name:
+        description: "Name of the project, also used as the SonarQube project key (e.g. facility-api)"
+        type: string
+        required: true
+
+      dotnet-project:
+        description: "Path to the .csproj to build (default: <project-name>/<project-name>.csproj)"
+        type: string
+        required: false
+        default: ""
+
+      exclude-paths:
+        description: "Comma-separated folders not to scan for SAST (shared submodules are scanned in their own repo)"
+        type: string
+        required: false
+        default: "dotnet-shared"
+
+      trivy-severity:
+        description: "Dependency CVE severities that fail the gate"
+        type: string
+        required: false
+        default: "CRITICAL,HIGH"
+
+      enforce:
+        description: "true = a finding fails the run (gate). false = findings are only reported as warnings"
+        type: boolean
+        required: false
+        default: true
+
+    secrets:
+      SONAR_TOKEN:
+        description: "SonarQube project analysis token for this project"
+        required: true
+
+      SONAR_HOST_URL:
+        description: "SonarQube server URL"
+        required: true
+
+      ALL_REPOS_READONLY:
+        description: "Read-only token for all repos (checkout + submodules)"
+        required: true
+
+# Least privilege: the jobs only read code. Checkout uses the ALL_REPOS_READONLY token like the other centralized workflows.
+permissions:
+  contents: read
+
+env:
+  # Pinned tool versions (bump deliberately, never "latest").
+  GITLEAKS_VERSION: "8.30.1"
+  SEMGREP_VERSION: "1.184.0"
+  TRIVY_VERSION: "0.76.2"
+  SONARSCANNER_DOTNET_VERSION: "12.1.0"
+  DOTNET_VERSION: "9.0.x"
+
+jobs:
+  # ---------- 1. SECRETS ----------
+  secrets-scan:
+    name: Secrets (Gitleaks)
+    runs-on: ${{ inputs.runs-on || 'ubuntu-latest' }}
+    steps:
+      - name: Checkout (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Gitleaks scans every commit, not only the latest files
+          token: ${{ secrets.ALL_REPOS_READONLY }}
+
+      - name: Install Gitleaks (verified checksum)
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL -o "$tarball" "$base/$tarball"
+          curl -sSfL -o checksums.txt "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          grep " ${tarball}\$" checksums.txt | sha256sum -c -
+          tar -xzf "$tarball" gitleaks
+          sudo install gitleaks /usr/local/bin/gitleaks
+
+      - name: Scan git history for secrets
+        env:
+          ENFORCE: ${{ inputs.enforce }}
+        run: |
+          set +e
+          # --redact keeps the secret values out of the logs; .gitleaksignore in the repo root is picked up automatically.
+          gitleaks git . --redact --verbose --report-format sarif --report-path gitleaks.sarif --exit-code 1
+          rc=$?
+          count=$(jq '[.runs[].results[]] | length' gitleaks.sarif 2>/dev/null || echo "?")
+          echo "### Secrets (Gitleaks): ${count} finding(s)" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -ne 0 ]; then
+            if [ "$ENFORCE" = "true" ]; then
+              echo "::error::Gitleaks found ${count} secret(s). Rotate them, then remove them or add the fingerprint to .gitleaksignore if it is a false positive."
+              exit "$rc"
+            fi
+            echo "::warning::Gitleaks found ${count} secret(s) (report only, enforce=false)."
+          fi
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gitleaks-report
+          path: gitleaks.sarif
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # ---------- 2. SAST: SONARQUBE ----------
+  sast-sonarqube:
+    name: SAST (SonarQube)
+    # SonarQube Community Build cannot analyse pull requests, so it runs on pushes and manual runs only.
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ inputs.runs-on || 'ubuntu-latest' }}
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # needed for blame data and "new code" detection
+          submodules: true
+          token: ${{ secrets.ALL_REPOS_READONLY }}
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Set up Java (required by the scanner)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Cache SonarQube analyzers
+        uses: actions/cache@v4
+        with:
+          path: ~/.sonar/cache
+          key: sonar-${{ runner.os }}-${{ env.SONARSCANNER_DOTNET_VERSION }}
+
+      - name: Install SonarScanner for .NET
+        run: dotnet tool install --global dotnet-sonarscanner --version "$SONARSCANNER_DOTNET_VERSION"
+
+      - name: Build and analyse
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          PROJECT_KEY: ${{ inputs.project-name }}
+          CSPROJ: ${{ inputs.dotnet-project || format('{0}/{0}.csproj', inputs.project-name) }}
+          EXCLUDES: ${{ inputs.exclude-paths }}
+          ENFORCE: ${{ inputs.enforce }}
+        run: |
+          set -euo pipefail
+          # Turn "dotnet-shared,other" into "dotnet-shared/**,other/**" for sonar.exclusions.
+          exclusions=$(echo "$EXCLUDES" | sed 's#[[:space:]]##g; s#,#/**,#g; s#$#/**#')
+          dotnet sonarscanner begin \
+            /k:"$PROJECT_KEY" \
+            /d:sonar.host.url="$SONAR_HOST_URL" \
+            /d:sonar.token="$SONAR_TOKEN" \
+            /d:sonar.exclusions="$exclusions" \
+            /d:sonar.qualitygate.wait=true \
+            /d:sonar.qualitygate.timeout=300
+          dotnet build "$CSPROJ" -c Release --no-incremental
+          set +e
+          # "end" uploads the analysis and, with qualitygate.wait=true, fails when the Starcom Gate fails.
+          dotnet sonarscanner end /d:sonar.token="$SONAR_TOKEN"
+          rc=$?
+          echo "### SAST (SonarQube): quality gate $([ $rc -eq 0 ] && echo PASSED || echo FAILED) - ${SONAR_HOST_URL}/dashboard?id=${PROJECT_KEY}" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -ne 0 ]; then
+            if [ "$ENFORCE" = "true" ]; then
+              echo "::error::SonarQube quality gate failed. Details: ${SONAR_HOST_URL}/dashboard?id=${PROJECT_KEY}"
+              exit "$rc"
+            fi
+            echo "::warning::SonarQube quality gate failed (report only, enforce=false)."
+          fi
+
+  # ---------- 3. SAST: SEMGREP ----------
+  sast-semgrep:
+    name: SAST (Semgrep)
+    runs-on: ${{ inputs.runs-on || 'ubuntu-latest' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.ALL_REPOS_READONLY }}
+
+      - name: Install Semgrep
+        run: pipx install "semgrep==${SEMGREP_VERSION}"
+
+      - name: Scan code
+        env:
+          EXCLUDES: ${{ inputs.exclude-paths }}
+          ENFORCE: ${{ inputs.enforce }}
+        run: |
+          set +e
+          exclude_args=""
+          for p in $(echo "$EXCLUDES" | tr ',' ' '); do exclude_args="$exclude_args --exclude $p"; done
+          # Only ERROR-severity security rules fail the gate. .semgrepignore and "// nosemgrep" comments in the repo are respected.
+          semgrep scan \
+            --config p/csharp \
+            --config p/owasp-top-ten \
+            --severity ERROR \
+            $exclude_args \
+            --sarif-output=semgrep.sarif \
+            --error
+          rc=$?
+          count=$(jq '[.runs[].results[]] | length' semgrep.sarif 2>/dev/null || echo "?")
+          echo "### SAST (Semgrep): ${count} finding(s)" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -ne 0 ]; then
+            if [ "$ENFORCE" = "true" ]; then
+              echo "::error::Semgrep found ${count} security issue(s). Fix them, or mark a confirmed false positive with a '// nosemgrep' comment."
+              exit "$rc"
+            fi
+            echo "::warning::Semgrep found ${count} issue(s) (report only, enforce=false)."
+          fi
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semgrep-report
+          path: semgrep.sarif
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # ---------- 4. SCA: DEPENDENCIES ----------
+  sca-dependencies:
+    name: Dependencies (Trivy)
+    runs-on: ${{ inputs.runs-on || 'ubuntu-latest' }}
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+          token: ${{ secrets.ALL_REPOS_READONLY }}
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Build to resolve the full dependency tree
+        env:
+          CSPROJ: ${{ inputs.dotnet-project || format('{0}/{0}.csproj', inputs.project-name) }}
+        run: |
+          set -euo pipefail
+          # The build writes <project>.deps.json, which lists every NuGet package (direct + transitive) the service ships with.
+          dotnet build "$CSPROJ" -c Release -o "$RUNNER_TEMP/build-out"
+          ls "$RUNNER_TEMP"/build-out/*.deps.json
+
+      - name: Scan dependencies for known CVEs
+        env:
+          SEVERITY: ${{ inputs.trivy-severity }}
+          ENFORCE: ${{ inputs.enforce }}
+        run: |
+          set +e
+          # .trivyignore in the repo root = the skip list (one CVE per line, optional "exp:YYYY-MM-DD" so the exception expires).
+          ignore_args=""
+          [ -f .trivyignore ] && ignore_args="--ignorefile /repo/.trivyignore"
+          # --ignore-unfixed: only CVEs that already have a fixed version can fail the gate.
+          docker run --rm \
+            -v "$RUNNER_TEMP/build-out:/scan:ro" \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v "$GITHUB_WORKSPACE:/out" \
+            "aquasec/trivy:${TRIVY_VERSION}" fs /scan \
+            --scanners vuln \
+            --severity "$SEVERITY" \
+            --ignore-unfixed \
+            $ignore_args \
+            --format json --output /out/trivy-deps.json \
+            --exit-code 1
+          rc=$?
+          count=$(jq '[.Results[]?.Vulnerabilities[]?] | length' trivy-deps.json 2>/dev/null || echo "?")
+          {
+            echo "### Dependencies (Trivy): ${count} fixable ${SEVERITY} CVE(s)"
+            jq -r '.Results[]?.Vulnerabilities[]? | "- \(.Severity) \(.VulnerabilityID) in \(.PkgName) \(.InstalledVersion) -> fixed in \(.FixedVersion)"' trivy-deps.json 2>/dev/null
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -ne 0 ]; then
+            if [ "$ENFORCE" = "true" ]; then
+              echo "::error::Trivy found ${count} fixable ${SEVERITY} CVE(s) in NuGet dependencies. Upgrade the packages, or add an accepted CVE to .trivyignore with an expiry date."
+              exit "$rc"
+            fi
+            echo "::warning::Trivy found ${count} CVE(s) (report only, enforce=false)."
+          fi
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-dependencies-report
+          path: trivy-deps.json
+          if-no-files-found: ignore
+          retention-days: 30
